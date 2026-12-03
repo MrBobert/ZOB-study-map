@@ -198,6 +198,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     <button class="chip" data-layer="approach" aria-pressed="true"><span class="sw"></span>Approach</button>
     <button class="chip" id="t-nb" aria-pressed="true">Neighbors</button>
     <button class="chip" id="t-labels" aria-pressed="true">Labels</button>
+    <button class="chip" id="t-cam" aria-pressed="true" title="Move the camera to each new aircraft, route or question">Auto-zoom</button>
     <button class="chip" id="t-scope" aria-pressed="false" title="Black scope look: grey lines, yellow data blocks">Scope</button>
     <button class="chip" id="t-map" aria-expanded="false" aria-controls="map-menu">Map <span id="t-map-n"></span> ▾</button>
     <div class="menu" id="map-menu" hidden>
@@ -401,7 +402,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
 
   // ---------- state ----------
   const st = {
-    mode: 'explore', layers: new Set(['low', 'high', 'approach']), labels: true, apts: false, nb: true, view3d: false, adj: false,
+    mode: 'explore', layers: new Set(['low', 'high', 'approach']), labels: true, apts: false, nb: true, view3d: false, adj: false, autoCam: true,
     focus: '', marker: null, results: null,
     ch: null, // { lat, lon, answer, rows:[{sid,lo,hi}], checked }
     score: { right: 0, total: 0 }, radiusIdx: 2, ringIdx: 1, split: false, geo: false, terrain: false, vor: false, ndb: false, poi: null, tr: null, trFlow: '', trQuiz: false, trScore: { right: 0, total: 0 },
@@ -1076,7 +1077,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     fitTraffic(); renderPanel(); draw();
   }
   function fitTraffic() {
-    const t = st.tr; if (!t) return;
+    const t = st.tr; if (!t || !st.autoCam) return;
     const pts = t.ex.a7.concat([t.ex.cross]);
     const lats = pts.map(p => p[0]), lons = pts.map(p => p[1]);
     fit({ minLat: Math.min(...lats) - 0.35, maxLat: Math.max(...lats) + 0.35, minLon: Math.min(...lons) - 0.5, maxLon: Math.max(...lons) + 0.5 });
@@ -1403,6 +1404,10 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     if (st.mode === 'challenge') newChallenge(); else renderPanel();
     draw();
   });
+  const tCam = document.getElementById('t-cam');
+  const setCam = v => { st.autoCam = v; tCam.setAttribute('aria-pressed', v); try { localStorage.setItem('zob-cam', v ? '1' : '0'); } catch (e) {} };
+  tCam.onclick = () => setCam(!st.autoCam);
+  { let v = true; try { v = localStorage.getItem('zob-cam') !== '0'; } catch (e) {} setCam(v); }
   const tScope = document.getElementById('t-scope');
   const setScope = v => {
     st.scope = v; tScope.setAttribute('aria-pressed', v);
@@ -1529,6 +1534,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     else ensureVisible(a.lat, a.lon);
   }
   function fitAirports(list = aptPool()) {
+    if (!st.autoCam) return;
     const lats = list.map(a => a.lat), lons = list.map(a => a.lon);
     fit({ minLat: Math.min(...lats) - 0.15, maxLat: Math.max(...lats) + 0.15, minLon: Math.min(...lons) - 0.2, maxLon: Math.max(...lons) + 0.2 });
   }
@@ -1862,6 +1868,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     saveUR();
   }
   function fitUserRoute() {
+    if (!st.autoCam) return;
     const r = st.ur.res, pts = r && r.pts.length ? r.pts : st.ur.tap ? [{ lat: st.ur.tap[0], lon: st.ur.tap[1] }] : [];
     if (!pts.length) return;
     const lats = pts.map(p => p.lat), lons = pts.map(p => p.lon);
@@ -2385,7 +2392,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     renderPanel(); draw();
   }
   function fitHandoff() {
-    const h = st.ho; if (!h) return;
+    const h = st.ho; if (!h || !st.autoCam) return;
     const pts = [h.start, ...h.path.slice(0, Math.min(h.path.length, h.L + 40))];
     const lats = pts.map(p => p.lat), lons = pts.map(p => p.lon);
     fit({ minLat: Math.min(...lats) - 0.25, maxLat: Math.max(...lats) + 0.25, minLon: Math.min(...lons) - 0.35, maxLon: Math.max(...lons) + 0.35 });
