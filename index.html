@@ -2204,6 +2204,11 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
   }
   const HO_STAY = 10;                       // NM: a sector the route only clips for less than this gets a point-out, not the handoff
   const HO_RATES = [3, 4, 5];               // climb/descent gradients checked, in hundreds of feet per NM (300–500 ft/NM)
+  function hoGap(p, sid, alt) { // rough distance (NM, up to 4) from a point to a sector's airspace at an altitude
+    const k0 = Math.cos(p.lat * Math.PI / 180);
+    for (let r = 0.25; r <= 4; r += 0.25) for (let k = 0; k < 16; k++) { const an = k * Math.PI / 8; if (ownerAt(p.lat + r / 60 * Math.cos(an), p.lon + r / 60 * Math.sin(an) / k0, alt) === sid) return r; }
+    return null;
+  }
   function hoEvalRate(start, legs, a0, a1, rate) {
     const path = hoPath(start, legs);
     const altAt = d => a1 > a0 ? Math.min(a1, a0 + rate * d) : Math.max(a1, a0 - rate * d);
@@ -2237,6 +2242,9 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
         if (!o || o === HO_SECTOR || o === target || o === p.sid) continue;
         let dmin = PO_DIST;
         for (let r = 0.25; r < PO_DIST; r += 0.25) if (ownerAt(...at(r), alt) === o) { dmin = r; break; }
+        // ignore airspace behind it: only count it if the gap closes from where the aircraft started
+        const d0 = hoGap(path[0], o, Math.round(path[0].alt / 10) * 10);
+        if (d0 !== null && d0 <= dmin + 0.25) continue;
         const cur = po.get(o);
         if (!cur || (cur.kind === 'near' && dmin < cur.dist)) po.set(o, { sid: o, kind: 'near', at: p, dist: dmin, toward: at(dmin) });
       }
@@ -2268,6 +2276,12 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
       const a0 = 40 + 10 * Math.floor(Math.random() * 23);                 // 040–260
       const lat = minLat + Math.random() * (maxLat - minLat), lon = minLon + Math.random() * (maxLon - minLon);
       if (ownerAt(lat, lon, a0) !== HO_SECTOR) continue;
+      { // well inside our airspace: nothing else within 3 NM at the starting altitude (it was handed to us, not about to clip something behind it)
+        const k0 = Math.cos(lat * Math.PI / 180);
+        let clear = true;
+        for (let k = 0; k < 16 && clear; k++) for (const r of [1.5, 3]) { const an = k * Math.PI / 8; if (ownerAt(lat + r / 60 * Math.cos(an), lon + r / 60 * Math.sin(an) / k0, a0) !== HO_SECTOR) { clear = false; break; } }
+        if (!clear) continue;
+      }
       let a1 = a0;
       if (st.hoAlt && Math.random() < 0.75) {
         a1 = Math.random() < 0.5 ? a0 + 20 + 10 * Math.floor(Math.random() * 12) : a0 - 20 - 10 * Math.floor(Math.random() * 12);
