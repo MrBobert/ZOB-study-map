@@ -2202,39 +2202,63 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     });
     return pts;
   }
+  const HO_STAY = 10;                       // NM: a sector the route only clips for less than this gets a point-out, not the handoff
+  const HO_RATES = [3, 4, 5];               // climb/descent gradients checked, in hundreds of feet per NM (300–500 ft/NM)
+  function hoEvalRate(start, legs, a0, a1, rate) {
+    const path = hoPath(start, legs);
+    const altAt = d => a1 > a0 ? Math.min(a1, a0 + rate * d) : Math.max(a1, a0 - rate * d);
+    path.forEach(p => { p.alt = Math.round(altAt(p.d)); p.sid = ownerAt(p.lat, p.lon, Math.round(p.alt / 10) * 10); });
+    let L = -1;
+    path.forEach((p, i) => { if (p.sid === HO_SECTOR) L = i; });
+    if (L < 2 || L >= path.length - 1) return { why: `never leaves ${HO_SECTOR}` };
+    const exit = path[L + 1];
+    if (exit.d > 110) return { why: 'exit too far' };
+    // runs of ownership after the last exit from our sector
+    const runs = [];
+    for (let i = L + 1; i < path.length; i++) {
+      const r = runs[runs.length - 1];
+      if (r && r.sid === path[i].sid) r.end = i; else runs.push({ sid: path[i].sid, start: i, end: i });
+    }
+    runs.forEach(r => r.len = path[r.end].d - path[r.start].d + 0.5);
+    const tr = runs.find((r, k) => r.sid && (r.len >= HO_STAY || k === runs.length - 1));
+    if (!tr) return { why: 'no receiving sector' };
+    const target = tr.sid;
+    const po = new Map();
+    const addClip = (sid, p, len) => { if (sid && sid !== HO_SECTOR && sid !== target && (!po.has(sid) || po.get(sid).kind !== 'clip')) po.set(sid, { sid, kind: 'clip', at: p, dist: 0, len }); };
+    // clipped before our last exit, and clipped between our exit and the receiving sector
+    for (let i = 0; i <= L; i++) if (path[i].sid !== HO_SECTOR) addClip(path[i].sid, path[i], null);
+    runs.slice(0, runs.indexOf(tr)).forEach(r => addClip(r.sid, path[r.start], r.len));
+    // within 2.5 NM of anyone else's airspace while we still own it or it's in clipped airspace
+    for (let i = 0; i < tr.start; i++) {
+      const p = path[i], alt = Math.round(p.alt / 10) * 10, k0 = Math.cos(p.lat * Math.PI / 180);
+      for (let k = 0; k < 16; k++) {
+        const an = k * Math.PI / 8, at = r => [p.lat + r / 60 * Math.cos(an), p.lon + r / 60 * Math.sin(an) / k0];
+        const o = ownerAt(...at(PO_DIST), alt);
+        if (!o || o === HO_SECTOR || o === target || o === p.sid) continue;
+        let dmin = PO_DIST;
+        for (let r = 0.25; r < PO_DIST; r += 0.25) if (ownerAt(...at(r), alt) === o) { dmin = r; break; }
+        const cur = po.get(o);
+        if (!cur || (cur.kind === 'near' && dmin < cur.dist)) po.set(o, { sid: o, kind: 'near', at: p, dist: dmin, toward: at(dmin) });
+      }
+    }
+    return { path, L, exit, target, entry: path[tr.start], stay: tr.len, pos: [...po.values()] };
+  }
   function hoEval(start, legs, a0, a1, via, dest, force) {
-      const path = hoPath(start, legs);
-      const rate = 3;                                                       // ~300 ft/NM climbing or descending
-      const altAt = d => a1 > a0 ? Math.min(a1, a0 + rate * d) : Math.max(a1, a0 - rate * d);
-      path.forEach(p => { p.alt = Math.round(altAt(p.d)); p.sid = ownerAt(p.lat, p.lon, Math.round(p.alt / 10) * 10); });
-      let L = -1;
-      path.forEach((p, i) => { if (p.sid === HO_SECTOR) L = i; });
-      if (L < 2 || L >= path.length - 1) return (hoEval.why = `L=${L} of ${path.length}`, null);                           // never leaves within the route
-      const exit = path[L + 1], target = exit.sid, tf = flashId(target);
-      if (!target || !tf || exit.d > 110) return (hoEval.why = `target ${target} ${tf} at ${exit && Math.round(exit.d)}`, null);
-      // anything entered before the last exit is clipped airspace; anything within 2.5 NM (same altitude) needs a point-out
-      const po = new Map();
-      for (let i = 0; i <= L; i++) {
-        const p = path[i];
-        if (p.sid && p.sid !== HO_SECTOR && p.sid !== target && !po.has(p.sid)) po.set(p.sid, { sid: p.sid, kind: 'clip', at: p, dist: 0 });
-      }
-      for (let i = 0; i <= L; i++) {
-        const p = path[i]; if (p.sid !== HO_SECTOR) continue;
-        const k0 = Math.cos(p.lat * Math.PI / 180);
-        for (let k = 0; k < 16; k++) {
-          const an = k * Math.PI / 8, at = r => [p.lat + r / 60 * Math.cos(an), p.lon + r / 60 * Math.sin(an) / k0];
-          const o = ownerAt(...at(PO_DIST), Math.round(p.alt / 10) * 10);
-          if (!o || o === HO_SECTOR || o === target) continue;
-          let dmin = PO_DIST;
-          for (let r = 0.25; r < PO_DIST; r += 0.25) if (ownerAt(...at(r), Math.round(p.alt / 10) * 10) === o) { dmin = r; break; }
-          const cur = po.get(o);
-          if (!cur || (cur.kind === 'near' && dmin < cur.dist)) po.set(o, { sid: o, kind: 'near', at: p, dist: dmin, toward: at(dmin) });
-        }
-      }
-      const pos = [...po.values()];
-      if (pos.some(x => !flashId(x.sid))) return (hoEval.why = 'po ' + pos.map(x => x.sid).join(','), null);                          // only drill IDs we know
-      if (!st.hoPO && pos.length && !force) return null;
-      return { cs: hoCallsign(), start, legs, via, dest, a0, a1, path, L, exit, target, tf, pos, ans: null, poAns: [], checked: false, input: '' };
+    const rates = a0 === a1 ? [3] : HO_RATES;
+    const R = rates.map(r => ({ r, ...hoEvalRate(start, legs, a0, a1, r) }));
+    const bad = R.find(x => !x.target);
+    if (bad) return (hoEval.why = bad.why, null);
+    if (R.some(x => x.target !== R[0].target)) return (hoEval.why = 'receiving sector depends on climb rate: ' + R.map(x => x.target).join(','), null);
+    const target = R[0].target, tf = flashId(target);
+    if (!tf) return (hoEval.why = 'no flash ID for ' + target, null);
+    // point-outs needed at every rate are required; at only some rates, optional
+    const all = new Map();
+    R.forEach(x => x.pos.forEach(p => { const e = all.get(p.sid) || { ...p, rates: [] }; e.rates.push(x.r); if (p.kind === 'clip' && e.kind !== 'clip') Object.assign(e, p, { rates: e.rates }); all.set(p.sid, e); }));
+    const pos = [...all.values()].map(p => ({ ...p, req: p.rates.length === R.length }));
+    if (pos.some(x => !flashId(x.sid))) return (hoEval.why = 'po ' + pos.map(x => x.sid).join(','), null);
+    if (!st.hoPO && pos.length && !force) return null;
+    const mid = R.find(x => x.r === 3) || R[0];
+    return { cs: hoCallsign(), start, legs, via, dest, a0, a1, path: mid.path, L: mid.L, exit: mid.exit, entry: mid.entry, stay: mid.stay, target, tf, pos, rates, ans: null, poAns: [], checked: false, input: '' };
   }
   function genHandoff() {
     const S = byId[HO_SECTOR], V = S.volumes;
@@ -2268,12 +2292,12 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     return null;
   }
   window.__hoTest = (from, a0, a1, to) => {
-    const f = fixPos(from), d = fixPos(to) || airportPos(to);
+    const f = Array.isArray(from) ? { lat: from[0], lon: from[1] } : fixPos(from), d = fixPos(to) || airportPos(to);
     const dest = { id: to, lat: d.lat, lon: d.lon };
     const h = hoEval({ lat: f.lat, lon: f.lon }, [dest], a0, a1, null, dest, true);
     if (!h) return hoEval.why;
     st.ho = h; if (h) fitHandoff(); renderPanel(); draw();
-    return h ? { flash: h.tf, target: h.target, exitNM: Math.round(h.exit.d), exitAlt: h.exit.alt, pos: h.pos.map(x => [flashId(x.sid), x.kind, +x.dist.toFixed(1), Math.round(x.at.d)]) } : null;
+    return h ? { flash: h.tf, target: h.target, exitNM: Math.round(h.exit.d), exitAlt: h.exit.alt, pos: h.pos.map(x => [flashId(x.sid), x.kind, x.req ? 'req' : 'opt@' + x.rates.join(''), +x.dist.toFixed(1), Math.round(x.at.d)]) } : null;
   };
   function newHandoff() {
     st.ho = genHandoff();
@@ -2292,9 +2316,9 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     const h = st.ho;
     h.ans = normFlash(flash);
     h.poAns = [...new Set(pos.map(normFlash).filter(x => x && x !== 'NONE'))];
-    const need = h.pos.map(x => flashId(x.sid));
+    const req = h.pos.filter(x => x.req).map(x => flashId(x.sid)), may = h.pos.map(x => flashId(x.sid));
     h.flashOk = h.ans === h.tf;
-    h.poOk = need.length === h.poAns.length && need.every(n => h.poAns.includes(n));
+    h.poOk = req.every(n => h.poAns.includes(n)) && h.poAns.every(n => may.includes(n));
     h.checked = true;
     st.hoScore.total++; if (h.flashOk && h.poOk) st.hoScore.right++;
     renderPanel(); draw();
@@ -2308,16 +2332,17 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     ctx.font = '500 10px "IBM Plex Mono", monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     h.legs.forEach(p => { const [x, y] = toScr(p.lat, p.lon); ctx.fillStyle = 'rgba(232,236,242,.9)'; ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x + 3.5, y + 2.5); ctx.lineTo(x - 3.5, y + 2.5); ctx.closePath(); ctx.fill(); ctx.fillText(p.id.replace(/^K(?=[A-Z]{3}$)/, ''), x + 6, y - 7); });
     if (h.checked) {
-      const [ex, ey] = toScr(h.exit.lat, h.exit.lon);
+      let [ex, ey] = toScr(h.exit.lat, h.exit.lon);
       ctx.strokeStyle = h.flashOk ? '#7ee0a8' : '#ff7a7a'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(ex, ey, 7, 0, Math.PI * 2); ctx.stroke();
-      const tag = `${h.tf} · ${fmtAlt(Math.round(h.exit.alt / 10) * 10)}`;
+      if (h.entry && h.entry !== h.exit) { [ex, ey] = toScr(h.entry.lat, h.entry.lon); ctx.beginPath(); ctx.arc(ex, ey, 7, 0, Math.PI * 2); ctx.stroke(); }
+      const tag = `${h.tf} · ${fmtAlt(Math.round((h.entry || h.exit).alt / 10) * 10)}`;
       ctx.font = '700 11px "IBM Plex Mono", monospace'; const tw = ctx.measureText(tag).width;
       ctx.fillStyle = 'rgba(10,14,19,.88)'; ctx.fillRect(ex + 10, ey - 9, tw + 8, 18); ctx.fillStyle = h.flashOk ? '#7ee0a8' : '#ff7a7a'; ctx.fillText(tag, ex + 14, ey);
       h.pos.forEach(x => {
         const [px, py] = toScr(x.at.lat, x.at.lon);
         ctx.strokeStyle = '#ffc857'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2); ctx.stroke();
         if (x.toward) { const [tx, ty] = toScr(x.toward[0], x.toward[1]); ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(tx, ty); ctx.stroke(); ctx.setLineDash([]); }
-        const t2 = `PO ${flashId(x.sid)}`; const w2 = ctx.measureText(t2).width;
+        const t2 = `PO ${flashId(x.sid)}${x.req ? '' : '?'}`; const w2 = ctx.measureText(t2).width;
         ctx.fillStyle = 'rgba(10,14,19,.88)'; ctx.fillRect(px - w2 - 18, py - 9, w2 + 8, 18); ctx.fillStyle = '#ffc857'; ctx.fillText(t2, px - w2 - 14, py);
       });
     }
@@ -2348,7 +2373,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
         <div class="kv"><span>Aircraft</span><b>${esc(h.cs)}</b></div>
         <div class="kv"><span>Position</span><b>${esc(describePoint([h.start.lat, h.start.lon]))}</b></div>
         <div class="kv"><span>Route</span><b>Direct ${esc(route)}</b></div>
-        <div class="kv"><span>Altitude</span><b>${esc(altWords(h))}</b></div>
+        <div class="kv"><span>Altitude</span><b>${esc(altWords(h))}${h.a0 !== h.a1 ? '<br><i>Climb/descent rate not fixed: checked at 300–500 ft/NM</i>' : ''}</b></div>
       </div>`;
     const choices = hoChoices();
     if (!h.checked) {
@@ -2362,15 +2387,16 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
       html += `<div class="actions"><button class="btn primary" id="ho-check">Check</button><button class="btn" id="ho-next">Skip</button><span class="score">${st.hoScore.right}/${st.hoScore.total} correct</span></div>`;
     } else {
       const ok = h.flashOk && h.poOk;
-      const need = h.pos.map(x => flashId(x.sid));
-      const exitWhy = h.exit.alt !== h.path[h.L].alt || true ? `Leaves ${esc(S.display.split(' ')[0])} ${Math.round(h.exit.d)} NM along the route, ${esc(describePoint([h.exit.lat, h.exit.lon]))}, ${h.a0 === h.a1 || h.exit.alt === h.a1 ? 'at' : h.a1 > h.a0 ? 'climbing through' : 'descending through'} ${fmtAlt(Math.round(h.exit.alt / 10) * 10)}` : '';
+      const req = h.pos.filter(x => x.req).map(x => flashId(x.sid)), opt = h.pos.filter(x => !x.req).map(x => flashId(x.sid));
+      const rateTxt = rs => { const a = Math.min(...rs) * 100, b = Math.max(...rs) * 100; return a === b ? `${a} ft/NM` : `${a}–${b} ft/NM`; };
+      const exitWhy = h.exit.alt !== h.path[h.L].alt || true ? `Leaves ${esc(S.display.split(' ')[0])} ${Math.round(h.exit.d)} NM along the route, ${esc(describePoint([h.exit.lat, h.exit.lon]))}, ${h.a0 === h.a1 || h.exit.alt === h.a1 ? 'at' : h.a1 > h.a0 ? 'climbing through' : 'descending through'} ${fmtAlt(Math.round(h.exit.alt / 10) * 10)}${h.entry !== h.exit ? `, clips ${h.pos.filter(x => x.kind === 'clip' && x.len != null).map(x => esc(byId[x.sid].display) + ` for ${Math.max(1, Math.round(x.len))} NM`).join(' and ')}, then enters ${esc(byId[h.target].display)} ${Math.round(h.entry.d)} NM along` : ''}` : '';
       html += `<p class="verdict ${ok ? 'good' : 'bad'}">${ok ? 'Correct' : 'Not quite'}</p>
         <div class="tcard">
           <div class="kv"><span>Flash to</span><b style="color:${h.flashOk ? 'var(--good)' : 'var(--bad)'}">${esc(h.tf)}${h.flashOk ? ' ✓' : ` ✗ <i>(you: ${esc(h.ans || '—')})</i>`}</b></div>
           <div class="kv"><span>Receiving</span><b>${esc(h.tf === 'U' ? 'Buffalo approach (incl. Erie)' : byId[h.target].display)}</b></div>
           <div class="kv"><span>Why</span><b>${exitWhy}</b></div>
-          ${st.hoPO ? `<div class="kv"><span>Point out</span><b style="color:${h.poOk ? 'var(--good)' : 'var(--bad)'}">${need.length ? need.map(esc).join(', ') : 'None'}${h.poOk ? ' ✓' : ` ✗ <i>(you: ${esc(h.poAns.join(', ') || 'none')})</i>`}</b></div>
-          ${h.pos.map(x => `<div class="kv"><span>${esc(flashId(x.sid))}</span><b>${esc(byId[x.sid].display)}: ${x.kind === 'clip' ? `the route clips it ${Math.round(x.at.d)} NM along, at ${fmtAlt(Math.round(x.at.alt / 10) * 10)}` : `passes ${x.dist.toFixed(1)} NM from it ${Math.round(x.at.d)} NM along, at ${fmtAlt(x.at.alt)} (under ${PO_DIST} NM)`}</b></div>`).join('')}` : ''}
+          ${st.hoPO ? `<div class="kv"><span>Point out</span><b style="color:${h.poOk ? 'var(--good)' : 'var(--bad)'}">${req.length ? req.map(esc).join(', ') : opt.length ? 'None required' : 'None'}${opt.length ? `<i> · optional: ${opt.map(esc).join(', ')} (depends on climb rate)</i>` : ''}${h.poOk ? ' ✓' : ` ✗ <i>(you: ${esc(h.poAns.join(', ') || 'none')})</i>`}</b></div>
+          ${h.pos.map(x => `<div class="kv"><span>${esc(flashId(x.sid))}</span><b>${esc(byId[x.sid].display)}${x.req ? '' : ` <i>(only at ${rateTxt(x.rates)})</i>`}: ${x.kind === 'clip' ? `the route clips it ${Math.round(x.at.d)} NM along, at ${fmtAlt(Math.round(x.at.alt / 10) * 10)}` : `passes ${x.dist.toFixed(1)} NM from it ${Math.round(x.at.d)} NM along, at ${fmtAlt(x.at.alt)} (under ${PO_DIST} NM)`}</b></div>`).join('')}` : ''}
         </div>
         <div class="actions"><button class="btn primary" id="ho-next">Next aircraft</button><span class="score">${st.hoScore.right}/${st.hoScore.total} correct</span></div>`;
     }
