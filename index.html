@@ -461,7 +461,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     ctx.closePath();
   }
   function highlightIds() {
-    if (st.mode === 'traffic' && st.trHO) return new Set(st.ho ? [HO_SECTOR].concat(st.ho.checked ? [st.ho.target, ...st.ho.pos.map(x => x.sid)] : []) : [HO_SECTOR]);
+    if (st.mode === 'traffic' && st.trHO) return new Set(st.ho ? [HO_SECTOR].concat(st.ho.checked ? [st.ho.show.target, ...st.ho.show.pos.map(x => x.sid)] : []) : [HO_SECTOR]);
     if (st.mode === 'traffic' && st.trUser) return new Set(st.ur.res ? st.ur.res.secs.filter(s => s.sid).map(s => s.sid) : []);
     if (st.mode === 'traffic') return st.tr && st.tr.owner && (!st.trQuiz || st.tr.checked) ? new Set([st.tr.owner]) : new Set();
     if (st.mode === 'explore' && st.results) return new Set(st.results.map(r => r.sid));
@@ -2202,81 +2202,131 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     });
     return pts;
   }
-  const HO_STAY = 10;                       // NM: a sector the route only clips for less than this gets a point-out, not the handoff
   const HO_RATES = [3, 4, 5];               // climb/descent gradients checked, in hundreds of feet per NM (300–500 ft/NM)
+  // How long it spends in the first sector past ours decides who gets the handoff (minutes at its groundspeed):
+  const HO_CLIP_T = 1.5;                    // under this it's a clip: hand off to the next sector and point out
+  const HO_PREF_T = 3, HO_PREF_SKIM_T = 5;  // under this (or under 5 if it just rides that sector's edge) the next sector is the better handoff
+  const HO_ALT_T = 5, HO_ALT_SKIM_T = 6;    // under this (6 when riding the edge), either handoff is accepted
+  // aircraft: type, groundspeed (kts, by altitude for jets), ceiling (hundreds of feet)
+  const HO_FLEET = [
+    { w: 6, calls: ['AAL', 'DAL', 'UAL', 'JBU', 'SWA', 'NKS'], types: ['B738', 'A320', 'A321', 'B739', 'B38M'], jet: true, ceil: 370 },
+    { w: 4, calls: ['RPA', 'EDV', 'ASH', 'SKW', 'ENY'], types: ['E175', 'CRJ9', 'CRJ7', 'E145'], jet: true, ceil: 370 },
+    { w: 2, calls: ['EJA', 'LXJ'], types: ['C56X', 'CL35', 'E55P', 'C68A'], jet: true, ceil: 410 },
+    { w: 3, calls: ['N'], types: [['C172', 110, 100], ['PA28', 115, 100], ['SR22', 165, 150], ['BE36', 160, 140]], jet: false },
+    { w: 2, calls: ['N'], types: [['C208', 160, 160], ['BE20', 250, 250], ['PC12', 260, 270]], jet: false },
+  ];
+  const jetGs = alt => alt <= 100 ? 250 : alt < 180 ? 320 : alt < 240 ? 380 : 430;
+  function hoAircraft() {
+    const tot = HO_FLEET.reduce((a, f) => a + f.w, 0);
+    let r = Math.random() * tot, F = HO_FLEET[0];
+    for (const f of HO_FLEET) { if ((r -= f.w) < 0) { F = f; break; } }
+    const c = pick(F.calls), t = pick(F.types);
+    const cs = c === 'N' ? 'N' + (100 + Math.floor(Math.random() * 899)) + String.fromCharCode(65 + Math.floor(Math.random() * 26), 65 + Math.floor(Math.random() * 26)) : c + (100 + Math.floor(Math.random() * (c.length === 3 && F.w === 6 ? 2900 : 5800)));
+    return F.jet ? { cs, type: t, jet: true, ceil: F.ceil, gs: jetGs } : { cs, type: t[0], jet: false, ceil: t[2], gs: () => t[1] };
+  }
   function hoGap(p, sid, alt) { // rough distance (NM, up to 4) from a point to a sector's airspace at an altitude
     const k0 = Math.cos(p.lat * Math.PI / 180);
     for (let r = 0.25; r <= 4; r += 0.25) for (let k = 0; k < 16; k++) { const an = k * Math.PI / 8; if (ownerAt(p.lat + r / 60 * Math.cos(an), p.lon + r / 60 * Math.sin(an) / k0, alt) === sid) return r; }
     return null;
   }
+  const a10 = a => Math.round(a / 10) * 10;
   function hoEvalRate(start, legs, a0, a1, rate) {
     const path = hoPath(start, legs);
     const altAt = d => a1 > a0 ? Math.min(a1, a0 + rate * d) : Math.max(a1, a0 - rate * d);
-    path.forEach(p => { p.alt = Math.round(altAt(p.d)); p.sid = ownerAt(p.lat, p.lon, Math.round(p.alt / 10) * 10); });
+    path.forEach(p => { p.alt = Math.round(altAt(p.d)); p.sid = ownerAt(p.lat, p.lon, a10(p.alt)); });
     let L = -1;
     path.forEach((p, i) => { if (p.sid === HO_SECTOR) L = i; });
     if (L < 2 || L >= path.length - 1) return { why: `never leaves ${HO_SECTOR}` };
     const exit = path[L + 1];
     if (exit.d > 110) return { why: 'exit too far' };
-    // runs of ownership after the last exit from our sector
     const runs = [];
     for (let i = L + 1; i < path.length; i++) {
       const r = runs[runs.length - 1];
       if (r && r.sid === path[i].sid) r.end = i; else runs.push({ sid: path[i].sid, start: i, end: i });
     }
     runs.forEach(r => r.len = path[r.end].d - path[r.start].d + 0.5);
-    const tr = runs.find((r, k) => r.sid && (r.len >= HO_STAY || k === runs.length - 1));
-    if (!tr) return { why: 'no receiving sector' };
-    const target = tr.sid;
-    const po = new Map();
+    return { path, L, exit, runs };
+  }
+  // the handoff to runs[k], with everything that then needs a point-out
+  function hoOption(R, k) {
+    const { path, L, runs } = R, tr = runs[k], target = tr.sid, po = new Map();
     const addClip = (sid, p, len) => { if (sid && sid !== HO_SECTOR && sid !== target && (!po.has(sid) || po.get(sid).kind !== 'clip')) po.set(sid, { sid, kind: 'clip', at: p, dist: 0, len }); };
-    // clipped before our last exit, and clipped between our exit and the receiving sector
     for (let i = 0; i <= L; i++) if (path[i].sid !== HO_SECTOR) addClip(path[i].sid, path[i], null);
-    runs.slice(0, runs.indexOf(tr)).forEach(r => addClip(r.sid, path[r.start], r.len));
-    // within 2.5 NM of anyone else's airspace while we still own it or it's in clipped airspace
+    runs.slice(0, k).forEach(r => addClip(r.sid, path[r.start], r.len));
     for (let i = 0; i < tr.start; i++) {
-      const p = path[i], alt = Math.round(p.alt / 10) * 10, k0 = Math.cos(p.lat * Math.PI / 180);
-      for (let k = 0; k < 16; k++) {
-        const an = k * Math.PI / 8, at = r => [p.lat + r / 60 * Math.cos(an), p.lon + r / 60 * Math.sin(an) / k0];
+      const p = path[i], alt = a10(p.alt), k0 = Math.cos(p.lat * Math.PI / 180);
+      for (let q = 0; q < 16; q++) {
+        const an = q * Math.PI / 8, at = r => [p.lat + r / 60 * Math.cos(an), p.lon + r / 60 * Math.sin(an) / k0];
         const o = ownerAt(...at(PO_DIST), alt);
         if (!o || o === HO_SECTOR || o === target || o === p.sid) continue;
         let dmin = PO_DIST;
         for (let r = 0.25; r < PO_DIST; r += 0.25) if (ownerAt(...at(r), alt) === o) { dmin = r; break; }
-        // ignore airspace behind it: only count it if the gap closes from where the aircraft started
-        const d0 = hoGap(path[0], o, Math.round(path[0].alt / 10) * 10);
+        const d0 = hoGap(path[0], o, a10(path[0].alt));          // airspace behind it doesn't count
         if (d0 !== null && d0 <= dmin + 0.25) continue;
         const cur = po.get(o);
         if (!cur || (cur.kind === 'near' && dmin < cur.dist)) po.set(o, { sid: o, kind: 'near', at: p, dist: dmin, toward: at(dmin) });
       }
     }
-    return { path, L, exit, target, entry: path[tr.start], stay: tr.len, pos: [...po.values()] };
+    return { target, entry: path[tr.start], pos: [...po.values()] };
   }
-  function hoEval(start, legs, a0, a1, via, dest, force) {
+  // which sectors are acceptable handoffs at this climb rate, and which is preferred
+  function hoCands(R, ac) {
+    const { path, runs } = R;
+    const mins = r => r.len / ac.gs(path[r.start].alt) * 60;
+    const eff = runs.map((r, k) => k).filter(k => runs[k].sid && (mins(runs[k]) >= HO_CLIP_T || k === runs.length - 1));
+    if (!eff.length || runs.slice(0, eff[0]).some(r => !r.sid)) return null;
+    const k0 = eff[0], k1 = eff[1], r0 = runs[k0], t0 = mins(r0);
+    let skim = false;
+    if (k1 !== undefined) { // does it just ride along the edge of the first sector, next to the second?
+      let near = 0, n = 0;
+      for (let i = r0.start; i <= r0.end; i += 2) { n++; if (hoGap(path[i], runs[k1].sid, a10(path[i].alt)) !== null && hoGap(path[i], runs[k1].sid, a10(path[i].alt)) <= PO_DIST) near++; }
+      skim = n > 0 && near / n >= 0.7;
+    }
+    let c;
+    if (k1 === undefined || t0 >= (skim ? HO_ALT_SKIM_T : HO_ALT_T)) c = [{ k: k0, pref: true }];
+    else if (t0 < (skim ? HO_PREF_SKIM_T : HO_PREF_T)) c = [{ k: k1, pref: true }, { k: k0, pref: false }];
+    else c = [{ k: k0, pref: true }, { k: k1, pref: false }];
+    return { c, t0, skim, first: r0.sid, second: k1 !== undefined ? runs[k1].sid : null, gs0: ac.gs(path[r0.start].alt), len0: r0.len };
+  }
+  function hoEval(start, legs, a0, a1, via, dest, force, ac) {
+    ac = ac || hoAircraft();
     const rates = a0 === a1 ? [3] : HO_RATES;
     const R = rates.map(r => ({ r, ...hoEvalRate(start, legs, a0, a1, r) }));
-    const bad = R.find(x => !x.target);
+    const bad = R.find(x => !x.runs);
     if (bad) return (hoEval.why = bad.why, null);
-    if (R.some(x => x.target !== R[0].target)) return (hoEval.why = 'receiving sector depends on climb rate: ' + R.map(x => x.target).join(','), null);
-    const target = R[0].target, tf = flashId(target);
-    if (!tf) return (hoEval.why = 'no flash ID for ' + target, null);
-    // point-outs needed at every rate are required; at only some rates, optional
-    const all = new Map();
-    R.forEach(x => x.pos.forEach(p => { const e = all.get(p.sid) || { ...p, rates: [] }; e.rates.push(x.r); if (p.kind === 'clip' && e.kind !== 'clip') Object.assign(e, p, { rates: e.rates }); all.set(p.sid, e); }));
-    const pos = [...all.values()].map(p => ({ ...p, req: p.rates.length === R.length }));
-    if (pos.some(x => !flashId(x.sid))) return (hoEval.why = 'po ' + pos.map(x => x.sid).join(','), null);
-    if (!st.hoPO && pos.length && !force) return null;
+    R.forEach(x => x.cands = hoCands(x, ac));
+    if (R.some(x => !x.cands)) return (hoEval.why = 'no receiving sector', null);
+    // acceptable at every climb rate
+    const sidsOf = x => x.cands.c.map(c => x.runs[c.k].sid);
+    let ok = sidsOf(R[0]).filter(s => R.every(x => sidsOf(x).includes(s)));
+    if (!ok.length) return (hoEval.why = 'receiving sector depends on climb rate', null);
     const mid = R.find(x => x.r === 3) || R[0];
-    return { cs: hoCallsign(), start, legs, via, dest, a0, a1, path: mid.path, L: mid.L, exit: mid.exit, entry: mid.entry, stay: mid.stay, target, tf, pos, rates, ans: null, poAns: [], checked: false, input: '' };
+    const prefSid = mid.runs[mid.cands.c.find(c => c.pref).k].sid;
+    const best = ok.includes(prefSid) ? prefSid : ok[0];
+    const options = ok.map(sid => {
+      const per = R.map(x => ({ r: x.r, o: hoOption(x, x.runs.findIndex((r, k) => r.sid === sid && x.cands.c.some(c => c.k === k))) }));
+      const all = new Map();
+      per.forEach(({ r, o }) => o.pos.forEach(p => { const e = all.get(p.sid) || { ...p, rates: [] }; e.rates.push(r); if (p.kind === 'clip' && e.kind !== 'clip') Object.assign(e, p, { rates: e.rates }); all.set(p.sid, e); }));
+      const pos = [...all.values()].map(p => ({ ...p, req: p.rates.length === R.length }));
+      const m = per.find(p => p.r === mid.r) || per[0];
+      return { target: sid, tf: flashId(sid), entry: m.o.entry, pos, best: sid === best };
+    }).sort((a, b) => b.best - a.best);
+    if (options.some(o => !o.tf || o.pos.some(x => !flashId(x.sid)))) return (hoEval.why = 'no flash ID', null);
+    if (!st.hoPO && options[0].pos.length && !force) return null;
+    return { cs: ac.cs, ac, start, legs, via, dest, a0, a1, path: mid.path, L: mid.L, exit: mid.exit, runs: mid.runs, cands: mid.cands, rates,
+      options, best: options[0], target: options[0].target, tf: options[0].tf, pos: options[0].pos, entry: options[0].entry, ans: null, poAns: [], checked: false, input: '' };
   }
   function genHandoff() {
     const S = byId[HO_SECTOR], V = S.volumes;
     const minLat = Math.min(...V.map(v => v.minLat)), maxLat = Math.max(...V.map(v => v.maxLat)), minLon = Math.min(...V.map(v => v.minLon)), maxLon = Math.max(...V.map(v => v.maxLon));
     const wantPO = st.hoPO && Math.random() < 0.45;
     for (let tries = 0; tries < 400; tries++) {
-      const a0 = 40 + 10 * Math.floor(Math.random() * 23);                 // 040–260
+      const ac = hoAircraft();
+      const top = Math.min(260, ac.ceil), bottom = ac.jet ? 40 : 30;
+      const a0 = bottom + 10 * Math.floor(Math.random() * ((top - bottom) / 10 + 1));
       const lat = minLat + Math.random() * (maxLat - minLat), lon = minLon + Math.random() * (maxLon - minLon);
       if (ownerAt(lat, lon, a0) !== HO_SECTOR) continue;
-      { // well inside our airspace: nothing else within 3 NM at the starting altitude (it was handed to us, not about to clip something behind it)
+      { // well inside our airspace: nothing else within 3 NM at the starting altitude
         const k0 = Math.cos(lat * Math.PI / 180);
         let clear = true;
         for (let k = 0; k < 16 && clear; k++) for (const r of [1.5, 3]) { const an = k * Math.PI / 8; if (ownerAt(lat + r / 60 * Math.cos(an), lon + r / 60 * Math.sin(an) / k0, a0) !== HO_SECTOR) { clear = false; break; } }
@@ -2285,33 +2335,34 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
       let a1 = a0;
       if (st.hoAlt && Math.random() < 0.75) {
         a1 = Math.random() < 0.5 ? a0 + 20 + 10 * Math.floor(Math.random() * 12) : a0 - 20 - 10 * Math.floor(Math.random() * 12);
-        a1 = Math.max(30, Math.min(370, a1));
+        a1 = Math.max(30, Math.min(ac.ceil, a1));
         if (a1 === a0) continue;
       }
       const far = hoTargets().filter(t => { const d = nmBetween([lat, lon], [t.lat, t.lon]); return d > 25 && d < 130; });
       if (!far.length) continue;
       const dest = pick(far);
-      // sometimes route via a VOR roughly on the way
       let legs = [dest], via = null;
       if (Math.random() < 0.3) {
         const brg = bearingTo([lat, lon], [dest.lat, dest.lon]);
         const mids = hoTargets().filter(t => t.id !== dest.id && !/^K/.test(t.id) && Math.abs(((bearingTo([lat, lon], [t.lat, t.lon]) - brg + 540) % 360) - 180) < 35 && nmBetween([lat, lon], [t.lat, t.lon]) > 12 && nmBetween([lat, lon], [t.lat, t.lon]) < nmBetween([lat, lon], [dest.lat, dest.lon]) - 10);
         if (mids.length) { via = pick(mids); legs = [via, dest]; }
       }
-      const h = hoEval({ lat, lon }, legs, a0, a1, via, dest);
+      const h = hoEval({ lat, lon }, legs, a0, a1, via, dest, false, ac);
       if (!h) continue;
       if (wantPO && !h.pos.length && tries < 300) continue;
       return h;
     }
     return null;
   }
-  window.__hoTest = (from, a0, a1, to) => {
+  window.__hoTest = (from, a0, a1, to, type) => {
     const f = Array.isArray(from) ? { lat: from[0], lon: from[1] } : fixPos(from), d = fixPos(to) || airportPos(to);
     const dest = { id: to, lat: d.lat, lon: d.lon };
-    const h = hoEval({ lat: f.lat, lon: f.lon }, [dest], a0, a1, null, dest, true);
+    let ac;
+    for (let i = 0; i < 500 && !ac; i++) { const a = hoAircraft(); if (!type || a.type === type) ac = a; }
+    const h = hoEval({ lat: f.lat, lon: f.lon }, [dest], a0, a1, null, dest, true, ac);
     if (!h) return hoEval.why;
-    st.ho = h; if (h) fitHandoff(); renderPanel(); draw();
-    return h ? { flash: h.tf, target: h.target, exitNM: Math.round(h.exit.d), exitAlt: h.exit.alt, pos: h.pos.map(x => [flashId(x.sid), x.kind, x.req ? 'req' : 'opt@' + x.rates.join(''), +x.dist.toFixed(1), Math.round(x.at.d)]) } : null;
+    st.ho = h; fitHandoff(); renderPanel(); draw();
+    return { type: ac.type, t0: +h.cands.t0.toFixed(1), skim: h.cands.skim, options: h.options.map(o => `${o.best ? 'BEST ' : ''}${o.tf} PO[${o.pos.map(x => flashId(x.sid) + (x.req ? '' : '?')).join(',')}]`) };
   };
   function newHandoff() {
     st.ho = genHandoff();
@@ -2326,33 +2377,36 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
   }
   const altWords = h => h.a0 === h.a1 ? `Level at ${fmtAlt(h.a0)}` : `Leaving ${fmtAlt(h.a0)}, ${h.a1 > h.a0 ? 'climbing' : 'descending'} to ${fmtAlt(h.a1)}`;
   const normFlash = s => (s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const poFits = (o, ans) => !st.hoPO || (o.pos.filter(x => x.req).every(x => ans.includes(flashId(x.sid))) && ans.every(n => o.pos.some(x => flashId(x.sid) === n)));
   function gradeHandoff(flash, pos) {
     const h = st.ho;
     h.ans = normFlash(flash);
     h.poAns = [...new Set(pos.map(normFlash).filter(x => x && x !== 'NONE'))];
-    const req = h.pos.filter(x => x.req).map(x => flashId(x.sid)), may = h.pos.map(x => flashId(x.sid));
-    h.flashOk = h.ans === h.tf;
-    h.poOk = req.every(n => h.poAns.includes(n)) && h.poAns.every(n => may.includes(n));
+    const same = h.options.filter(o => o.tf === h.ans);
+    h.show = same.find(o => poFits(o, h.poAns)) || same[0] || h.best;
+    h.flashOk = same.length > 0;
+    h.poOk = poFits(h.show, h.poAns);
     h.checked = true;
     st.hoScore.total++; if (h.flashOk && h.poOk) st.hoScore.right++;
     renderPanel(); draw();
   }
   function paintHandoff() {
     const h = st.ho; if (!h) return;
+    const O = h.checked ? h.show : h.best;
     ctx.save();
-    // projected path (dashed), fixes, destination
     ctx.setLineDash([6, 5]); ctx.lineWidth = 1.6; ctx.strokeStyle = 'rgba(232,236,242,.75)';
     ctx.beginPath(); [h.start, ...h.legs].forEach((p, i) => { const [x, y] = toScr(p.lat, p.lon); i ? ctx.lineTo(x, y) : ctx.moveTo(x, y); }); ctx.stroke(); ctx.setLineDash([]);
     ctx.font = '500 10px "IBM Plex Mono", monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
     h.legs.forEach(p => { const [x, y] = toScr(p.lat, p.lon); ctx.fillStyle = 'rgba(232,236,242,.9)'; ctx.beginPath(); ctx.moveTo(x, y - 4); ctx.lineTo(x + 3.5, y + 2.5); ctx.lineTo(x - 3.5, y + 2.5); ctx.closePath(); ctx.fill(); ctx.fillText(p.id.replace(/^K(?=[A-Z]{3}$)/, ''), x + 6, y - 7); });
     if (h.checked) {
+      const good = h.flashOk && h.poOk, col = good ? '#7ee0a8' : '#ff7a7a';
       let [ex, ey] = toScr(h.exit.lat, h.exit.lon);
-      ctx.strokeStyle = h.flashOk ? '#7ee0a8' : '#ff7a7a'; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(ex, ey, 7, 0, Math.PI * 2); ctx.stroke();
-      if (h.entry && h.entry !== h.exit) { [ex, ey] = toScr(h.entry.lat, h.entry.lon); ctx.beginPath(); ctx.arc(ex, ey, 7, 0, Math.PI * 2); ctx.stroke(); }
-      const tag = `${h.tf} · ${fmtAlt(Math.round((h.entry || h.exit).alt / 10) * 10)}`;
+      ctx.strokeStyle = col; ctx.lineWidth = 2.2; ctx.beginPath(); ctx.arc(ex, ey, 7, 0, Math.PI * 2); ctx.stroke();
+      if (O.entry && O.entry !== h.exit) { [ex, ey] = toScr(O.entry.lat, O.entry.lon); ctx.beginPath(); ctx.arc(ex, ey, 7, 0, Math.PI * 2); ctx.stroke(); }
+      const tag = `${O.tf} · ${fmtAlt(a10((O.entry || h.exit).alt))}`;
       ctx.font = '700 11px "IBM Plex Mono", monospace'; const tw = ctx.measureText(tag).width;
-      ctx.fillStyle = 'rgba(10,14,19,.88)'; ctx.fillRect(ex + 10, ey - 9, tw + 8, 18); ctx.fillStyle = h.flashOk ? '#7ee0a8' : '#ff7a7a'; ctx.fillText(tag, ex + 14, ey);
-      h.pos.forEach(x => {
+      ctx.fillStyle = 'rgba(10,14,19,.88)'; ctx.fillRect(ex + 10, ey - 9, tw + 8, 18); ctx.fillStyle = col; ctx.fillText(tag, ex + 14, ey);
+      O.pos.forEach(x => {
         const [px, py] = toScr(x.at.lat, x.at.lon);
         ctx.strokeStyle = '#ffc857'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(px, py, 6, 0, Math.PI * 2); ctx.stroke();
         if (x.toward) { const [tx, ty] = toScr(x.toward[0], x.toward[1]); ctx.setLineDash([3, 3]); ctx.beginPath(); ctx.moveTo(px, py); ctx.lineTo(tx, ty); ctx.stroke(); ctx.setLineDash([]); }
@@ -2360,14 +2414,13 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
         ctx.fillStyle = 'rgba(10,14,19,.88)'; ctx.fillRect(px - w2 - 18, py - 9, w2 + 8, 18); ctx.fillStyle = '#ffc857'; ctx.fillText(t2, px - w2 - 14, py);
       });
     }
-    // aircraft + data block
     const [ax, ay] = toScr(h.start.lat, h.start.lon), first = h.legs[0];
     const hdg = Math.atan2((first.lon - h.start.lon) * cos0, first.lat - h.start.lat);
     ctx.save(); ctx.translate(ax, ay); ctx.rotate(hdg);
     ctx.fillStyle = '#ffffff'; ctx.strokeStyle = '#0a0e13'; ctx.lineWidth = 1; ctx.beginPath();
     ctx.moveTo(0, -9); ctx.lineTo(2, -3); ctx.lineTo(9, 1); ctx.lineTo(9, 3); ctx.lineTo(2, 1); ctx.lineTo(1.5, 6); ctx.lineTo(4, 8.5); ctx.lineTo(4, 10); ctx.lineTo(0, 9); ctx.lineTo(-4, 10); ctx.lineTo(-4, 8.5); ctx.lineTo(-1.5, 6); ctx.lineTo(-2, 1); ctx.lineTo(-9, 3); ctx.lineTo(-9, 1); ctx.lineTo(-2, -3); ctx.closePath(); ctx.fill(); ctx.stroke(); ctx.restore();
     const altTxt = h.a0 === h.a1 ? `${String(h.a0).padStart(3, '0')}C` : `${String(h.a1).padStart(3, '0')}${h.a1 > h.a0 ? '↑' : '↓'}${String(h.a0).padStart(3, '0')}`;
-    const lines = [h.cs, altTxt, h.dest.id.replace(/^K(?=[A-Z]{3}$)/, '')];
+    const lines = [h.cs, altTxt, `${h.dest.id.replace(/^K(?=[A-Z]{3}$)/, '')} ${h.ac.gs(h.a0)}`];
     ctx.font = '600 11px "IBM Plex Mono", monospace'; ctx.textAlign = 'left'; ctx.textBaseline = 'top';
     const bw = Math.max(...lines.map(l => ctx.measureText(l).width)) + 8, bx = ax + 16, by = ay - 40;
     ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(ax + 8, ay - 6); ctx.lineTo(bx, by + 20); ctx.stroke();
@@ -2384,7 +2437,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     if (!h) return html + `<p class="hint">Couldn’t build a scenario with these options; try again.</p><div class="actions"><button class="btn primary" id="ho-next">New aircraft</button></div>`;
     const route = [h.via && h.via.id, h.dest.id].filter(Boolean).join(' ');
     html += `<div class="tcard">
-        <div class="kv"><span>Aircraft</span><b>${esc(h.cs)}</b></div>
+        <div class="kv"><span>Aircraft</span><b>${esc(h.cs)} · ${esc(h.ac.type)} · ${h.ac.gs(h.a0)} kts</b></div>
         <div class="kv"><span>Position</span><b>${esc(describePoint([h.start.lat, h.start.lon]))}</b></div>
         <div class="kv"><span>Route</span><b>Direct ${esc(route)}</b></div>
         <div class="kv"><span>Altitude</span><b>${esc(altWords(h))}${h.a0 !== h.a1 ? '<br><i>Climb/descent rate not fixed: checked at 300–500 ft/NM</i>' : ''}</b></div>
@@ -2401,17 +2454,23 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
       }
       html += `<div class="actions"><button class="btn primary" id="ho-check">Check</button><button class="btn" id="ho-next">Skip</button><span class="score">${st.hoScore.right}/${st.hoScore.total} correct</span></div>`;
     } else {
-      const ok = h.flashOk && h.poOk;
-      const req = h.pos.filter(x => x.req).map(x => flashId(x.sid)), opt = h.pos.filter(x => !x.req).map(x => flashId(x.sid));
+      const ok = h.flashOk && h.poOk, O = h.show, alt = O !== h.best;
       const rateTxt = rs => { const a = Math.min(...rs) * 100, b = Math.max(...rs) * 100; return a === b ? `${a} ft/NM` : `${a}–${b} ft/NM`; };
-      const exitWhy = h.exit.alt !== h.path[h.L].alt || true ? `Leaves ${esc(S.display.split(' ')[0])} ${Math.round(h.exit.d)} NM along the route, ${esc(describePoint([h.exit.lat, h.exit.lon]))}, ${h.a0 === h.a1 || h.exit.alt === h.a1 ? 'at' : h.a1 > h.a0 ? 'climbing through' : 'descending through'} ${fmtAlt(Math.round(h.exit.alt / 10) * 10)}${h.entry !== h.exit ? `, clips ${h.pos.filter(x => x.kind === 'clip' && x.len != null).map(x => esc(byId[x.sid].display) + ` for ${Math.max(1, Math.round(x.len))} NM`).join(' and ')}, then enters ${esc(byId[h.target].display)} ${Math.round(h.entry.d)} NM along` : ''}` : '';
-      html += `<p class="verdict ${ok ? 'good' : 'bad'}">${ok ? 'Correct' : 'Not quite'}</p>
+      const optTxt = o => `${esc(o.tf)}${st.hoPO ? (() => { const r = o.pos.filter(x => x.req).map(x => flashId(x.sid)), m = o.pos.filter(x => !x.req).map(x => flashId(x.sid)); return (r.length ? `, point out ${r.map(esc).join(', ')}` : ', no point-out') + (m.length ? ` <i>(optional: ${m.map(esc).join(', ')})</i>` : ''); })() : ''}`;
+      const name = sid => sid ? (flashId(sid) === 'U' ? 'Buffalo approach' : byId[sid].display) : 'no airspace data';
+      // where it goes after leaving us, up to the furthest acceptable receiver
+      const lastK = Math.max(...h.options.map(o => h.runs.findIndex(r => r.sid === o.target)));
+      const seq = h.runs.slice(0, lastK + 1).map(r => `${esc(name(r.sid))} for ${Math.max(1, Math.round(r.len))} NM (~${Math.max(1, Math.round(r.len / h.ac.gs(h.path[r.start].alt) * 60 * 2) / 2)} min)`).join(', then ');
+      const exitWhy = `Leaves ${esc(S.display.split(' ')[0])} ${Math.round(h.exit.d)} NM along the route, ${esc(describePoint([h.exit.lat, h.exit.lon]))}, ${h.a0 === h.a1 || h.exit.alt === h.a1 ? 'at' : h.a1 > h.a0 ? 'climbing through' : 'descending through'} ${fmtAlt(a10(h.exit.alt))}. Then ${seq}.`;
+      const C = h.cands;
+      const judgement = h.options.length > 1 ? `At ${Math.round(C.gs0)} kts it’s in ${esc(name(C.first))} for about ${Math.max(1, Math.round(C.t0 * 2) / 2)} min${C.skim ? ', mostly along its edge' : ''}, so ${h.best.target === C.first ? `working it there makes sense, but handing it straight to ${esc(name(C.second))} works too` : `handing it straight to ${esc(name(C.second))} and pointing it out makes sense, but giving it to ${esc(name(C.first))} works too`}.` : '';
+      html += `<p class="verdict ${ok ? 'good' : 'bad'}">${ok ? (alt ? 'Correct · also acceptable' : 'Correct') : 'Not quite'}</p>
         <div class="tcard">
-          <div class="kv"><span>Flash to</span><b style="color:${h.flashOk ? 'var(--good)' : 'var(--bad)'}">${esc(h.tf)}${h.flashOk ? ' ✓' : ` ✗ <i>(you: ${esc(h.ans || '—')})</i>`}</b></div>
-          <div class="kv"><span>Receiving</span><b>${esc(h.tf === 'U' ? 'Buffalo approach (incl. Erie)' : byId[h.target].display)}</b></div>
-          <div class="kv"><span>Why</span><b>${exitWhy}</b></div>
-          ${st.hoPO ? `<div class="kv"><span>Point out</span><b style="color:${h.poOk ? 'var(--good)' : 'var(--bad)'}">${req.length ? req.map(esc).join(', ') : opt.length ? 'None required' : 'None'}${opt.length ? `<i> · optional: ${opt.map(esc).join(', ')} (depends on climb rate)</i>` : ''}${h.poOk ? ' ✓' : ` ✗ <i>(you: ${esc(h.poAns.join(', ') || 'none')})</i>`}</b></div>
-          ${h.pos.map(x => `<div class="kv"><span>${esc(flashId(x.sid))}</span><b>${esc(byId[x.sid].display)}${x.req ? '' : ` <i>(only at ${rateTxt(x.rates)})</i>`}: ${x.kind === 'clip' ? `the route clips it ${Math.round(x.at.d)} NM along, at ${fmtAlt(Math.round(x.at.alt / 10) * 10)}` : `passes ${x.dist.toFixed(1)} NM from it ${Math.round(x.at.d)} NM along, at ${fmtAlt(x.at.alt)} (under ${PO_DIST} NM)`}</b></div>`).join('')}` : ''}
+          <div class="kv"><span>You</span><b style="color:${ok ? 'var(--good)' : 'var(--bad)'}">${esc(h.ans || '—')}${st.hoPO ? (h.poAns.length ? `, point out ${esc(h.poAns.join(', '))}` : ', no point-out') : ''} ${ok ? '✓' : '✗'}</b></div>
+          <div class="kv"><span>Best</span><b>${optTxt(h.best)}</b></div>
+          ${h.options.slice(1).map(o => `<div class="kv"><span>Also OK</span><b>${optTxt(o)}</b></div>`).join('')}
+          <div class="kv"><span>Why</span><b>${exitWhy}${judgement ? '<br>' + judgement : ''}</b></div>
+          ${st.hoPO ? O.pos.map(x => `<div class="kv"><span>PO ${esc(flashId(x.sid))}</span><b>${esc(byId[x.sid].display)}${x.req ? '' : ` <i>(only at ${rateTxt(x.rates)})</i>`}: ${x.kind === 'clip' ? `the route clips it ${Math.round(x.at.d)} NM along, at ${fmtAlt(a10(x.at.alt))}` : `passes ${x.dist.toFixed(1)} NM from it ${Math.round(x.at.d)} NM along, at ${fmtAlt(a10(x.at.alt))} (under ${PO_DIST} NM)`}</b></div>`).join('') : ''}
         </div>
         <div class="actions"><button class="btn primary" id="ho-next">Next aircraft</button><span class="score">${st.hoScore.right}/${st.hoScore.total} correct</span></div>`;
     }
