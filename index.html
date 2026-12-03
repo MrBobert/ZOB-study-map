@@ -2393,7 +2393,8 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     if (!h.checked) {
       if (st.hoInput === 'type') {
         html += `<div class="trow" style="margin-top:10px"><input id="ho-flash" class="search" placeholder="Flash to, e.g. N91, 70, U" autocomplete="off" spellcheck="false" autocapitalize="characters" value="${esc(h.input || '')}"></div>
-          ${st.hoPO ? `<input id="ho-po-in" class="search" style="margin-top:8px" placeholder="Point out to (blank if none), e.g. 50 N50" autocomplete="off" spellcheck="false" autocapitalize="characters">` : ''}`;
+          ${st.hoPO ? `<input id="ho-po-in" class="search" style="margin-top:8px" placeholder="Point out to (blank if none), e.g. 50 N50" autocomplete="off" spellcheck="false" autocapitalize="characters">
+          <p class="hint" style="font-size:12px;margin-top:6px">Space or Tab after the flash ID jumps to Point out; Enter checks, Enter again for the next aircraft.</p>` : ''}`;
       } else {
         html += `<select id="ho-flash" style="width:100%;margin-top:10px"><option value="">Flash to…</option>${choices.map(c => `<option value="${esc(c.f)}">${esc(c.label)}</option>`).join('')}</select>
           ${st.hoPO ? `<p class="hint" style="margin:10px 0 6px">Point out to (tap any that apply):</p><div class="opts">${choices.map(c => `<button class="opt" data-hopo="${esc(c.f)}" aria-pressed="false">${esc(c.f)}</button>`).join('')}</div>` : ''}`;
@@ -2433,12 +2434,21 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
       ck.onclick = go;
       const fl = g('ho-flash'), pi = g('ho-po-in');
       // Enter checks; Tab / Shift-Tab move between the two boxes (iPad Safari doesn't do this on its own)
+      const isTab = e => e.key === 'Tab' || e.code === 'Tab' || e.keyCode === 9;
       [fl, pi].forEach(el => { if (el && el.tagName === 'INPUT') el.onkeydown = e => {
-        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); go(); }
-        else if (e.key === 'Tab' && pi && fl.tagName === 'INPUT') { e.preventDefault(); (el === fl && !e.shiftKey ? pi : fl).focus(); }
+        if (e.key === 'Enter' || e.keyCode === 13) { e.preventDefault(); e.stopPropagation(); go(); }
+        else if (isTab(e) && pi && fl.tagName === 'INPUT') { e.preventDefault(); (el === fl && !e.shiftKey ? pi : fl).focus(); }
+        // Backspace in an empty Point-out box goes back to Flash to
+        else if (el === pi && e.key === 'Backspace' && !pi.value && fl.tagName === 'INPUT') { e.preventDefault(); fl.focus(); }
       }; });
       if (fl && fl.tagName === 'INPUT') {
-        fl.oninput = () => { st.ho.input = fl.value; };
+        // a space or comma after the flash ID moves to the Point-out box (works even where Tab never reaches the page)
+        fl.oninput = () => {
+          const m = fl.value.match(/^\s*(\S+)[\s,]+(.*)$/);
+          if (m && pi) { fl.value = m[1]; if (m[2]) pi.value = (pi.value ? pi.value + ' ' : '') + m[2]; pi.focus(); }
+          else if (m) fl.value = m[1] + (m[2] ? ' ' + m[2] : '');
+          st.ho.input = fl.value;
+        };
         if (!st.ho.focused) { st.ho.focused = true; try { fl.focus({ preventScroll: true }); } catch (e) { fl.focus(); } }
       }
     }
