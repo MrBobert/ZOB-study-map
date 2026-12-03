@@ -2431,10 +2431,24 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
         gradeHandoff(f, po);
       };
       ck.onclick = go;
-      ['ho-flash', 'ho-po-in'].forEach(id => { const el = g(id); if (el && el.tagName === 'INPUT') el.onkeydown = e => { if (e.key === 'Enter') go(); }; });
-      const fl = g('ho-flash'); if (fl && fl.tagName === 'INPUT') fl.oninput = () => { st.ho.input = fl.value; };
+      const fl = g('ho-flash'), pi = g('ho-po-in');
+      // Enter checks; Tab / Shift-Tab move between the two boxes (iPad Safari doesn't do this on its own)
+      [fl, pi].forEach(el => { if (el && el.tagName === 'INPUT') el.onkeydown = e => {
+        if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); go(); }
+        else if (e.key === 'Tab' && pi && fl.tagName === 'INPUT') { e.preventDefault(); (el === fl && !e.shiftKey ? pi : fl).focus(); }
+      }; });
+      if (fl && fl.tagName === 'INPUT') {
+        fl.oninput = () => { st.ho.input = fl.value; };
+        if (!st.ho.focused) { st.ho.focused = true; try { fl.focus({ preventScroll: true }); } catch (e) { fl.focus(); } }
+      }
     }
   }
+  // Enter goes to the next aircraft once the answer is shown
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Enter' || e.defaultPrevented || st.mode !== 'traffic' || !st.trHO || !st.ho || !st.ho.checked) return;
+    if (e.target && /^(INPUT|TEXTAREA|SELECT|BUTTON)$/.test(e.target.tagName)) return;
+    e.preventDefault(); newHandoff();
+  });
 
   // ---------- challenge ----------
   function newChallenge() {
