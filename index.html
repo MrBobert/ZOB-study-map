@@ -199,6 +199,7 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
     <button class="chip" id="t-nb" aria-pressed="true">Neighbors</button>
     <button class="chip" id="t-labels" aria-pressed="true">Labels</button>
     <button class="chip" id="t-cam" aria-pressed="true" title="Move the camera to each new aircraft, route or question">Auto-zoom</button>
+    <button class="chip" id="t-numpad" aria-pressed="false" title="Remap a real numeric keypad to the ERAM layout: 1 2 3 on top, 7 8 9 on the bottom">ERAM numpad</button>
     <button class="chip" id="t-scope" aria-pressed="false" title="Black scope look: grey lines, yellow data blocks">Scope</button>
     <button class="chip" id="t-map" aria-expanded="false" aria-controls="map-menu">Map <span id="t-map-n"></span> ▾</button>
     <div class="menu" id="map-menu" hidden>
@@ -1408,6 +1409,24 @@ canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block
   const setCam = v => { st.autoCam = v; tCam.setAttribute('aria-pressed', v); try { localStorage.setItem('zob-cam', v ? '1' : '0'); } catch (e) {} };
   tCam.onclick = () => setCam(!st.autoCam);
   { let v = true; try { v = localStorage.getItem('zob-cam') !== '0'; } catch (e) {} setCam(v); }
+  // ERAM keyboards put 1 2 3 on the top row of the keypad and 7 8 9 on the bottom. With this on, a real
+  // numpad (e.code Numpad1-9, NumLock on) types the ERAM digit; the top-row number keys are left alone.
+  const tNumpad = document.getElementById('t-numpad');
+  const NUMPAD_ERAM = { 7: '1', 8: '2', 9: '3', 4: '4', 5: '5', 6: '6', 1: '7', 2: '8', 3: '9' };
+  const setNumpad = v => { st.numpad = v; tNumpad.setAttribute('aria-pressed', v); try { localStorage.setItem('zob-numpad', v ? '1' : '0'); } catch (e) {} };
+  tNumpad.onclick = () => setNumpad(!st.numpad);
+  { let v = false; try { v = localStorage.getItem('zob-numpad') === '1'; } catch (e) {} setNumpad(v); }
+  document.addEventListener('keydown', e => {
+    if (!st.numpad || e.ctrlKey || e.metaKey || e.altKey) return;
+    const m = /^Numpad([1-9])$/.exec(e.code); if (!m || !/^[0-9]$/.test(e.key)) return;
+    const el = e.target, d = NUMPAD_ERAM[m[1]];
+    if (!el || !(el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && /^(text|search)$/i.test(el.type || 'text')))) return;
+    if (d === e.key) return;
+    e.preventDefault(); e.stopPropagation();
+    const a = el.selectionStart ?? el.value.length, b = el.selectionEnd ?? a;
+    el.setRangeText(d, a, b, 'end');
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, true);
   const tScope = document.getElementById('t-scope');
   const setScope = v => {
     st.scope = v; tScope.setAttribute('aria-pressed', v);
